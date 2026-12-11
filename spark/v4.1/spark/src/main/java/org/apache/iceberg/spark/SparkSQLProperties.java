@@ -131,4 +131,23 @@ public class SparkSQLProperties {
   // This determines how many rows are buffered before inferring shredded schema
   public static final String VARIANT_INFERENCE_BUFFER_SIZE =
       "spark.sql.iceberg.variant-inference-buffer-size";
+
+  // Controls whether runtime filters (e.g. from dynamic partition pruning) are also evaluated
+  // against per-file column bounds, which lets join keys that are not partition source columns
+  // prune data files at runtime
+  public static final String RUNTIME_FILTER_FILE_METRICS_ENABLED =
+      "spark.sql.iceberg.runtime-filter.file-metrics.enabled";
+  public static final boolean RUNTIME_FILTER_FILE_METRICS_ENABLED_DEFAULT = false;
+
+  // Columns are offered for file-metrics runtime filtering only if the scan reads at least this
+  // many bytes: on small scans the time saved does not cover the wait for the filtering side
+  public static final String RUNTIME_FILTER_FILE_METRICS_MIN_SCAN_SIZE =
+      "spark.sql.iceberg.runtime-filter.file-metrics.min-scan-size-bytes";
+  public static final long RUNTIME_FILTER_FILE_METRICS_MIN_SCAN_SIZE_DEFAULT = 1L << 30; // 1 GiB
+
+  // A column is offered for file-metrics runtime filtering only if the files are clustered on it:
+  // on average, a file's [lower, upper] range overlaps at most this percentage of the scan's files
+  public static final String RUNTIME_FILTER_FILE_METRICS_MAX_OVERLAP_PERCENT =
+      "spark.sql.iceberg.runtime-filter.file-metrics.max-overlap-percent";
+  public static final int RUNTIME_FILTER_FILE_METRICS_MAX_OVERLAP_PERCENT_DEFAULT = 50;
 }

@@ -208,6 +208,9 @@ val spark = SparkSession.builder()
 | spark.sql.iceberg.merge-schema                         | false                                                          | Enables modifying the table schema to match the write schema. Only adds columns missing columns                                 |
 | spark.sql.iceberg.report-column-stats                  | true                                                           | Report Puffin Table Statistics if available to Spark's Cost Based Optimizer. CBO must be enabled for this to be effective       |
 | spark.sql.iceberg.async-micro-batch-planning-enabled   | false                                                          | Enables asynchronous microbatch planning to reduce planning latency by pre-fetching file scan tasks                             |
+| spark.sql.iceberg.runtime-filter.file-metrics.enabled  | false                                                          | Also prunes data files with runtime filters (e.g. dynamic partition pruning) on non-partition columns, using per-file column bounds. Requires column bounds (metrics mode `truncate` or `full`) |
+| spark.sql.iceberg.runtime-filter.file-metrics.min-scan-size-bytes | 1073741824 (1 GiB)                                  | Non-partition columns are offered for runtime filtering only if the scan reads at least this many bytes                         |
+| spark.sql.iceberg.runtime-filter.file-metrics.max-overlap-percent | 50                                                  | Non-partition columns are offered for runtime filtering only if the files are clustered on them: on average, a file's bounds overlap at most this percentage of the scan's files |
 
 ### Read options
 
@@ -236,6 +239,7 @@ spark.read
 | streaming-snapshot-polling-interval-ms  | 30000                     | Overrides the polling time for async planner to refresh and detect new snapshots. Only affects when async-micro-batch-planning-enabled is set                                 |
 | async-queue-preload-file-limit          | 100                       | Overrides the number of files loaded to background queue initially. Tune to prevent queue starvation. Only affects when async-micro-batch-planning-enabled is set             |
 | async-queue-preload-row-limit           | 100000                    | Overrides the number of rows loaded to background queue initially. Tune to prevent queue starvation. Only affects when async-micro-batch-planning-enabled is set              |
+| runtime-filter-file-metrics-enabled     | As per session config     | Overrides spark.sql.iceberg.runtime-filter.file-metrics.enabled for this read |
 
 ### Write options
 

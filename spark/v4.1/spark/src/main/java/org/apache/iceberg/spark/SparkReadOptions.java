@@ -105,4 +105,8 @@ public class SparkReadOptions {
   public static final String TIMESTAMP_AS_OF = "timestampAsOf";
 
   public static final String AGGREGATE_PUSH_DOWN_ENABLED = "aggregate-push-down-enabled";
+
+  // Overrides spark.sql.iceberg.runtime-filter.file-metrics.enabled for a read
+  public static final String RUNTIME_FILTER_FILE_METRICS_ENABLED =
+      "runtime-filter-file-metrics-enabled";
 }

@@ -373,6 +373,46 @@ public class SparkReadConf {
         .parse();
   }
 
+  public boolean runtimeFilterFileMetricsEnabled() {
+    return confParser
+        .booleanConf()
+        .option(SparkReadOptions.RUNTIME_FILTER_FILE_METRICS_ENABLED)
+        .sessionConf(SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ENABLED)
+        .defaultValue(SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ENABLED_DEFAULT)
+        .parse();
+  }
+
+  public long runtimeFilterFileMetricsMinScanSize() {
+    long minScanSize =
+        confParser
+            .longConf()
+            .sessionConf(SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MIN_SCAN_SIZE)
+            .defaultValue(SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MIN_SCAN_SIZE_DEFAULT)
+            .parse();
+    Preconditions.checkArgument(
+        minScanSize >= 0,
+        "Invalid %s, must be >= 0: %s",
+        SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MIN_SCAN_SIZE,
+        minScanSize);
+    return minScanSize;
+  }
+
+  public int runtimeFilterFileMetricsMaxOverlapPercent() {
+    int maxOverlapPercent =
+        confParser
+            .intConf()
+            .sessionConf(SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MAX_OVERLAP_PERCENT)
+            .defaultValue(
+                SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MAX_OVERLAP_PERCENT_DEFAULT)
+            .parse();
+    Preconditions.checkArgument(
+        maxOverlapPercent >= 0 && maxOverlapPercent <= 100,
+        "Invalid %s, must be between 0 and 100: %s",
+        SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MAX_OVERLAP_PERCENT,
+        maxOverlapPercent);
+    return maxOverlapPercent;
+  }
+
   public boolean reportColumnStats() {
     return confParser
         .booleanConf()

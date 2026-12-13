@@ -101,7 +101,7 @@ class RuntimeFilterFileBounds {
     return residualEvaluator == null || residualEvaluator.eval(file);
   }
 
-  private static List<Expression> conjuncts(Expression expr) {
+  static List<Expression> conjuncts(Expression expr) {
     List<Expression> result = Lists.newArrayList();
     addConjuncts(expr, result);
     return result;

@@ -150,4 +150,18 @@ public class SparkSQLProperties {
   public static final String RUNTIME_FILTER_FILE_METRICS_MAX_OVERLAP_PERCENT =
       "spark.sql.iceberg.runtime-filter.file-metrics.max-overlap-percent";
   public static final int RUNTIME_FILTER_FILE_METRICS_MAX_OVERLAP_PERCENT_DEFAULT = 50;
+
+  // A runtime filter on a column offered for file-metrics filtering is applied only if it is
+  // selective: by file bounds, it keeps at most this percentage of the scan's files. Filters that
+  // keep more files are dropped, so they add no file or row-group filtering work
+  public static final String RUNTIME_FILTER_FILE_METRICS_MAX_SELECTIVITY_PERCENT =
+      "spark.sql.iceberg.runtime-filter.file-metrics.max-selectivity-percent";
+  public static final int RUNTIME_FILTER_FILE_METRICS_MAX_SELECTIVITY_PERCENT_DEFAULT = 90;
+
+  // Controls whether applied file-metrics runtime filters are also used to skip Parquet row groups
+  // (by row-group min/max, dictionaries and bloom filters) in the files that are read
+  public static final String RUNTIME_FILTER_FILE_METRICS_ROW_GROUP_FILTERING_ENABLED =
+      "spark.sql.iceberg.runtime-filter.file-metrics.row-group-filtering.enabled";
+  public static final boolean RUNTIME_FILTER_FILE_METRICS_ROW_GROUP_FILTERING_ENABLED_DEFAULT =
+      true;
 }

@@ -211,6 +211,8 @@ val spark = SparkSession.builder()
 | spark.sql.iceberg.runtime-filter.file-metrics.enabled  | false                                                          | Also prunes data files with runtime filters (e.g. dynamic partition pruning) on non-partition columns, using per-file column bounds. Requires column bounds (metrics mode `truncate` or `full`) |
 | spark.sql.iceberg.runtime-filter.file-metrics.min-scan-size-bytes | 1073741824 (1 GiB)                                  | Non-partition columns are offered for runtime filtering only if the scan reads at least this many bytes                         |
 | spark.sql.iceberg.runtime-filter.file-metrics.max-overlap-percent | 50                                                  | Non-partition columns are offered for runtime filtering only if the files are clustered on them: on average, a file's bounds overlap at most this percentage of the scan's files |
+| spark.sql.iceberg.runtime-filter.file-metrics.max-selectivity-percent | 90                                              | Selectivity check: a runtime filter on a non-partition column is applied only if, by file bounds, it keeps at most this percentage of the scan's files. Less selective filters are dropped, so they add no file or row-group filtering work |
+| spark.sql.iceberg.runtime-filter.file-metrics.row-group-filtering.enabled | true                                        | Also uses applied runtime filters on non-partition columns to skip Parquet row groups (by row-group min/max, dictionaries and bloom filters) in the files that are read |
 
 ### Read options
 

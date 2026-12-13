@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
@@ -46,6 +47,7 @@ import org.apache.iceberg.expressions.ExpressionUtil;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.metrics.ScanReport;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableSet;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
@@ -88,7 +90,11 @@ abstract class SparkRuntimeFilterableScan extends SparkPartitioningAwareScan<Par
   private final boolean fileMetricsFilteringEnabled;
   private final long fileMetricsMinScanSize;
   private final int fileMetricsMaxOverlapPercent;
+  private final int fileMetricsMaxSelectivityPercent;
+  private final boolean rowGroupFilteringEnabled;
   private Set<Integer> fileLevelFieldIds = null; // lazily computed from the planned tasks
+  // applied runtime filters on file-level columns, used by readers to skip Parquet row groups
+  private Expression rowGroupFilter = Expressions.alwaysTrue();
 
   protected SparkRuntimeFilterableScan(
       SparkSession spark,
@@ -104,6 +110,9 @@ abstract class SparkRuntimeFilterableScan extends SparkPartitioningAwareScan<Par
     this.fileMetricsFilteringEnabled = readConf.runtimeFilterFileMetricsEnabled();
     this.fileMetricsMinScanSize = readConf.runtimeFilterFileMetricsMinScanSize();
     this.fileMetricsMaxOverlapPercent = readConf.runtimeFilterFileMetricsMaxOverlapPercent();
+    this.fileMetricsMaxSelectivityPercent =
+        readConf.runtimeFilterFileMetricsMaxSelectivityPercent();
+    this.rowGroupFilteringEnabled = readConf.runtimeFilterFileMetricsRowGroupFilteringEnabled();
   }
 
   @Override
@@ -276,9 +285,18 @@ abstract class SparkRuntimeFilterableScan extends SparkPartitioningAwareScan<Par
         evaluatorsBySpecId.put(spec.specId(), inclusive);
       }
 
-      RuntimeFilterFileBounds fileBounds = fileBounds(runtimeFilter);
+      // conjuncts on file-level columns go through the selectivity check and are also used to skip
+      // row groups; other conjuncts (on partition source columns) are checked against file bounds
+      List<Expression> conjuncts = RuntimeFilterFileBounds.conjuncts(runtimeFilter);
+      List<Expression> fileLevelConjuncts =
+          conjuncts.stream().filter(this::isFileLevel).collect(Collectors.toList());
+      RuntimeFilterFileBounds otherBounds =
+          fileBounds(
+              conjuncts.stream()
+                  .filter(conjunct -> !isFileLevel(conjunct))
+                  .reduce(Expressions.alwaysTrue(), Expressions::and));
 
-      List<PartitionScanTask> filteredTasks = Lists.newArrayList();
+      List<PartitionScanTask> candidateTasks = Lists.newArrayList();
       int prunedByPartition = 0;
       int prunedByFileMetrics = 0;
 
@@ -286,13 +304,29 @@ abstract class SparkRuntimeFilterableScan extends SparkPartitioningAwareScan<Par
         Evaluator evaluator = evaluatorsBySpecId.get(task.spec().specId());
         if (!evaluator.eval(task.partition())) {
           prunedByPartition += 1;
-        } else if (fileBounds != null
-            && task.isFileScanTask()
-            && !fileBounds.mightMatch(task.asFileScanTask().file())) {
+        } else if (!mightMatch(otherBounds, task)) {
           prunedByFileMetrics += 1;
         } else {
-          filteredTasks.add(task);
+          candidateTasks.add(task);
         }
+      }
+
+      List<Expression> selectiveConjuncts = selectiveConjuncts(fileLevelConjuncts, candidateTasks);
+      RuntimeFilterFileBounds selectiveBounds =
+          fileBounds(
+              selectiveConjuncts.stream().reduce(Expressions.alwaysTrue(), Expressions::and));
+
+      List<PartitionScanTask> filteredTasks = Lists.newArrayList();
+      for (PartitionScanTask task : candidateTasks) {
+        if (mightMatch(selectiveBounds, task)) {
+          filteredTasks.add(task);
+        } else {
+          prunedByFileMetrics += 1;
+        }
+      }
+
+      if (rowGroupFilteringEnabled) {
+        this.rowGroupFilter = selectiveConjuncts.stream().reduce(rowGroupFilter, Expressions::and);
       }
 
       LOG.info(
@@ -315,8 +349,83 @@ abstract class SparkRuntimeFilterableScan extends SparkPartitioningAwareScan<Par
     }
   }
 
-  private RuntimeFilterFileBounds fileBounds(Expression runtimeFilter) {
+  @Override
+  protected Expression rowGroupFilter() {
+    return rowGroupFilter == Expressions.alwaysTrue() ? null : rowGroupFilter;
+  }
+
+  // whether the conjunct only references columns offered for file-level runtime filtering
+  private boolean isFileLevel(Expression conjunct) {
     if (!fileMetricsFilteringEnabled) {
+      return false;
+    }
+
+    try {
+      Set<Integer> fieldIds =
+          Binder.boundReferences(schema().asStruct(), ImmutableList.of(conjunct), caseSensitive());
+      return !fieldIds.isEmpty() && fileLevelFieldIds().containsAll(fieldIds);
+    } catch (ValidationException e) {
+      return false;
+    }
+  }
+
+  /**
+   * Selectivity check: returns the file-level conjuncts that, by file bounds, keep at most the
+   * configured percentage of the candidate files. A conjunct that keeps more files, e.g. because
+   * its values span the column's range, prunes too little to pay for file and row-group filtering.
+   */
+  private List<Expression> selectiveConjuncts(
+      List<Expression> conjuncts, List<PartitionScanTask> candidateTasks) {
+    if (conjuncts.isEmpty()) {
+      return conjuncts;
+    }
+
+    Map<String, DataFile> filesByLocation = Maps.newLinkedHashMap();
+    for (PartitionScanTask task : candidateTasks) {
+      if (task.isFileScanTask()) {
+        DataFile file = task.asFileScanTask().file();
+        filesByLocation.putIfAbsent(file.location(), file);
+      }
+    }
+
+    List<Expression> selective = Lists.newArrayList();
+    int fileCount = filesByLocation.size();
+    for (Expression conjunct : conjuncts) {
+      RuntimeFilterFileBounds bounds = fileBounds(conjunct);
+      if (bounds == null) {
+        continue;
+      }
+
+      long kept = filesByLocation.values().stream().filter(bounds::mightMatch).count();
+      boolean isSelective = kept * 100 <= (long) fileMetricsMaxSelectivityPercent * fileCount;
+      if (isSelective) {
+        selective.add(conjunct);
+      }
+
+      LOG.info(
+          "Runtime filter `{}` on {} keeps {} of {} file(s) by file metrics: {}",
+          ExpressionUtil.toSanitizedString(conjunct),
+          table().name(),
+          kept,
+          fileCount,
+          isSelective
+              ? "applied"
+              : "not applied, above the maximum selectivity of "
+                  + fileMetricsMaxSelectivityPercent
+                  + "%");
+    }
+
+    return selective;
+  }
+
+  private static boolean mightMatch(RuntimeFilterFileBounds bounds, PartitionScanTask task) {
+    return bounds == null
+        || !task.isFileScanTask()
+        || bounds.mightMatch(task.asFileScanTask().file());
+  }
+
+  private RuntimeFilterFileBounds fileBounds(Expression runtimeFilter) {
+    if (!fileMetricsFilteringEnabled || runtimeFilter == Expressions.alwaysTrue()) {
       return null;
     }
 

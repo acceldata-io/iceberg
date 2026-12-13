@@ -30,6 +30,8 @@ import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
@@ -38,6 +40,7 @@ import org.apache.iceberg.ParameterizedTestExtension;
 import org.apache.iceberg.Parameters;
 import org.apache.iceberg.PlanningMode;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
@@ -49,6 +52,8 @@ import org.apache.iceberg.spark.SparkCatalogConfig;
 import org.apache.iceberg.spark.SparkSQLProperties;
 import org.apache.iceberg.spark.SparkWriteOptions;
 import org.apache.iceberg.spark.TestBaseWithCatalog;
+import org.apache.spark.scheduler.SparkListener;
+import org.apache.spark.scheduler.SparkListenerTaskEnd;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.catalyst.analysis.NoSuchTableException;
@@ -460,6 +465,130 @@ public class TestRuntimeFilteringFileMetrics extends TestBaseWithCatalog {
   }
 
   @TestTemplate
+  public void testRowGroupsArePrunedInReadFiles() throws NoSuchTableException {
+    // 4 files with ids [1, 400], ..., [1201, 1600], each with 4 row groups of 100 rows
+    createFactTableWithSmallRowGroups(4, 400);
+    createLongDim(1, 2);
+    String query = joinOnIdQuery();
+    String expected = String.format("SELECT * FROM %s WHERE id = 1 ORDER BY id", tableName);
+
+    for (String vectorized : new String[] {"true", "false"}) {
+      sql(
+          "ALTER TABLE %s SET TBLPROPERTIES ('%s' = '%s')",
+          tableName, TableProperties.PARQUET_VECTORIZATION_ENABLED, vectorized);
+
+      withSQLConf(
+          FILE_METRICS_ON,
+          () -> {
+            // the first file is kept, and only its first row group is read
+            assertThat(scanOutputRows(query))
+                .as("Rows read, vectorized=" + vectorized)
+                .isEqualTo(100);
+            assertEquals("Should have expected rows", sql(expected), sql(query));
+          });
+
+      withSQLConf(
+          ImmutableMap.of(
+              SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ENABLED,
+              "true",
+              SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MIN_SCAN_SIZE,
+              "0",
+              SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ROW_GROUP_FILTERING_ENABLED,
+              "false"),
+          () -> {
+            // without row-group filtering, the whole first file is read
+            assertThat(scanOutputRows(query))
+                .as("Rows read, vectorized=" + vectorized)
+                .isEqualTo(400);
+            assertEquals("Should have expected rows", sql(expected), sql(query));
+          });
+    }
+  }
+
+  @TestTemplate
+  public void testRowGroupsArePrunedWithLargeInList() throws NoSuchTableException {
+    // 4 files with ids [1, 400], ..., [1201, 1600], each with 4 row groups of 100 rows;
+    // 300 dim keys in [1, 150] and [1201, 1350] hit 2 row groups in each of the first and last file
+    createFactTableWithSmallRowGroups(4, 400);
+    createLongDim(spark.range(1, 151).union(spark.range(1201, 1351)));
+    String query = joinOnIdQuery();
+
+    withSQLConf(
+        FILE_METRICS_ON,
+        () -> {
+          assertThat(scanOutputRows(query)).as("Rows read").isEqualTo(400);
+          assertEquals(
+              "Should have expected rows",
+              sql(
+                  "SELECT * FROM %s WHERE id <= 150 OR id BETWEEN 1201 AND 1350 ORDER BY id",
+                  tableName),
+              sql(query));
+        });
+  }
+
+  @TestTemplate
+  public void testNonSelectiveRuntimeFilterIsNotApplied() throws NoSuchTableException {
+    // 4 files with ids [1, 400], ..., [1201, 1600]; the dim keys hit every file
+    createFactTableWithSmallRowGroups(4, 400);
+    createLongDim(spark.range(1, 1601, 400));
+    String query = joinOnIdQuery();
+    String expected =
+        String.format("SELECT * FROM %s WHERE id IN (1, 401, 801, 1201) ORDER BY id", tableName);
+
+    // the filter keeps all files, above the default maximum selectivity (90%): nothing is pruned
+    withSQLConf(
+        FILE_METRICS_ON,
+        () -> {
+          assertQueryContainsRuntimeFilters(query, 1);
+          assertThat(scanOutputRows(query)).as("Rows read").isEqualTo(1600);
+          assertEquals("Should have expected rows", sql(expected), sql(query));
+        });
+
+    // when allowed, it is applied and skips all but the first row group of each file
+    withSQLConf(
+        ImmutableMap.of(
+            SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ENABLED,
+            "true",
+            SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MIN_SCAN_SIZE,
+            "0",
+            SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MAX_SELECTIVITY_PERCENT,
+            "100"),
+        () -> {
+          assertThat(scanOutputRows(query)).as("Rows read").isEqualTo(400);
+          assertEquals("Should have expected rows", sql(expected), sql(query));
+        });
+  }
+
+  @TestTemplate
+  public void testSelectivityCheckIsPerConjunct() throws NoSuchTableException {
+    // 4 files with ids [1, 400], ...; part = pmod(id, 2) spans [0, 1] in every file. A selective
+    // filter on id is applied while a non-selective one on part, offered as well, is dropped
+    createFactTableWithSmallRowGroups(4, 400);
+    createLongDim(1, 2);
+    String query =
+        String.format(
+            "SELECT f.* FROM %s f JOIN dim d ON f.id = d.id AND f.part = pmod(d.id, 2) "
+                + "AND d.date = DATE '1970-01-02' ORDER BY id",
+            tableName);
+
+    withSQLConf(
+        ImmutableMap.of(
+            SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ENABLED,
+            "true",
+            SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MIN_SCAN_SIZE,
+            "0",
+            SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MAX_OVERLAP_PERCENT,
+            "100"),
+        () -> {
+          assertThat(scanOutputRows(query)).as("Rows read").isEqualTo(100);
+          assertEquals(
+              "Should have expected rows",
+              sql("SELECT * FROM %s WHERE id = 1 ORDER BY id", tableName),
+              sql(query));
+        });
+  }
+
+  @TestTemplate
   public void testNullKeys() throws NoSuchTableException {
     sql("CREATE TABLE %s (id BIGINT, data STRING) USING iceberg", tableName);
     configurePlanningMode(planningMode);
@@ -531,6 +660,89 @@ public class TestRuntimeFilteringFileMetrics extends TestBaseWithCatalog {
         .write()
         .mode("append")
         .insertInto("dim");
+  }
+
+  // files with ids [1, rowsPerFile], [rowsPerFile + 1, 2 * rowsPerFile], ..., written one at a
+  // time so that the ranges are exact, with a row group every 100 rows
+  private void createFactTableWithSmallRowGroups(int numFiles, int rowsPerFile)
+      throws NoSuchTableException {
+    sql(
+        "CREATE TABLE %s (id BIGINT, part BIGINT, data STRING) USING iceberg "
+            + "TBLPROPERTIES ('%s' = '1', '%s' = '100', '%s' = '100')",
+        tableName,
+        TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES,
+        TableProperties.PARQUET_ROW_GROUP_CHECK_MIN_RECORD_COUNT,
+        TableProperties.PARQUET_ROW_GROUP_CHECK_MAX_RECORD_COUNT);
+    configurePlanningMode(planningMode);
+
+    for (int file = 0; file < numFiles; file += 1) {
+      spark
+          .range((long) file * rowsPerFile + 1, (long) (file + 1) * rowsPerFile + 1, 1, 1)
+          .withColumn("part", expr("pmod(id, 2)"))
+          .withColumn("data", expr("CAST(id AS STRING)"))
+          .select("id", "part", "data")
+          .writeTo(tableName)
+          .option(SparkWriteOptions.DISTRIBUTION_MODE, "none")
+          .append();
+    }
+
+    Table table = validationCatalog.loadTable(tableIdent);
+    assertThat(table.currentSnapshot().addedDataFiles(table.io())).hasSize(1);
+    assertThat(table.snapshots()).hasSize(numFiles);
+  }
+
+  // a dim whose keys for date 1970-01-02 are the given ids
+  private void createLongDim(Dataset<Long> ids) {
+    sql("CREATE TABLE dim (id BIGINT, date DATE) USING parquet");
+    ids.withColumn("date", expr("DATE '1970-01-02'"))
+        .select("id", "date")
+        .coalesce(1)
+        .write()
+        .mode("append")
+        .insertInto("dim");
+  }
+
+  /**
+   * Runs the query without its ORDER BY and returns the number of records its tasks read from the
+   * Iceberg table: all records read minus those read from the dim, which is read once for the
+   * broadcast that the runtime filter reuses. ORDER BY is removed because its range partitioning
+   * runs an extra sampling job over the scan.
+   */
+  private long scanOutputRows(String query) {
+    int orderBy = query.lastIndexOf(" ORDER BY ");
+    String unordered = orderBy >= 0 ? query.substring(0, orderBy) : query;
+    return recordsRead(unordered) - recordsRead("SELECT * FROM dim");
+  }
+
+  private long recordsRead(String query) {
+    AtomicLong recordsRead = new AtomicLong();
+    SparkListener listener =
+        new SparkListener() {
+          @Override
+          public void onTaskEnd(SparkListenerTaskEnd taskEnd) {
+            if (taskEnd.taskMetrics() != null) {
+              recordsRead.addAndGet(taskEnd.taskMetrics().inputMetrics().recordsRead());
+            }
+          }
+        };
+
+    drainListenerBus();
+    spark.sparkContext().addSparkListener(listener);
+    try {
+      spark.sql(query).collectAsList();
+      drainListenerBus();
+      return recordsRead.get();
+    } finally {
+      spark.sparkContext().removeSparkListener(listener);
+    }
+  }
+
+  private void drainListenerBus() {
+    try {
+      spark.sparkContext().listenerBus().waitUntilEmpty();
+    } catch (TimeoutException e) {
+      throw new RuntimeException(e);
+    }
   }
 
   private String joinOnIdQuery() {

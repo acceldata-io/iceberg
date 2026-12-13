@@ -31,6 +31,8 @@ import java.util.stream.Stream;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentScanTask;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.Partitioning;
 import org.apache.iceberg.ScanTask;
@@ -44,6 +46,8 @@ import org.apache.iceberg.data.DeleteFilter;
 import org.apache.iceberg.data.DeleteLoader;
 import org.apache.iceberg.deletes.DeleteCounter;
 import org.apache.iceberg.encryption.EncryptingFileIO;
+import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
@@ -105,6 +109,19 @@ abstract class BaseReader<T, TaskT extends ScanTask> implements Closeable {
   }
 
   protected abstract CloseableIterator<T> open(TaskT task);
+
+  /**
+   * Returns the filter to pass to a data file reader: the task's residual and, for Parquet files,
+   * the row-group filter. Iceberg's Parquet readers use the filter only to skip row groups, so
+   * adding the row-group filter does not change which rows are returned.
+   */
+  protected static Expression readFilter(FileScanTask task, Expression rowGroupFilter) {
+    if (rowGroupFilter == null || task.file().format() != FileFormat.PARQUET) {
+      return task.residual();
+    }
+
+    return Expressions.and(task.residual(), rowGroupFilter);
+  }
 
   protected abstract Stream<ContentFile<?>> referencedFiles(TaskT task);
 

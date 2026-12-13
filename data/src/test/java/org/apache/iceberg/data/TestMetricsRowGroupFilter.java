@@ -926,6 +926,58 @@ public class TestMetricsRowGroupFilter {
   }
 
   @TestTemplate
+  public void testIntegerInLargeList() {
+    // the ORC filter is evaluated by ORC, not by ParquetMetricsRowGroupFilter
+    assumeThat(format).isEqualTo(FileFormat.PARQUET);
+
+    // more values than the IN predicate limit, all outside [30, 79]: below and above the range
+    List<Integer> outside = Lists.newArrayList();
+    for (int i = 1; i <= 150; i += 1) {
+      outside.add(INT_MIN_VALUE - i);
+      outside.add(INT_MAX_VALUE + i);
+    }
+
+    assertThat(shouldRead(in("id", outside)))
+        .as("Should not read: no value between lower and upper bounds")
+        .isFalse();
+
+    List<Integer> withLower = Lists.newArrayList(outside);
+    withLower.add(INT_MIN_VALUE);
+    assertThat(shouldRead(in("id", withLower)))
+        .as("Should read: id equal to lower bound (30 == 30)")
+        .isTrue();
+
+    List<Integer> withUpper = Lists.newArrayList(outside);
+    withUpper.add(INT_MAX_VALUE);
+    assertThat(shouldRead(in("id", withUpper)))
+        .as("Should read: id equal to upper bound (79 == 79)")
+        .isTrue();
+
+    List<Integer> withMiddle = Lists.newArrayList(outside);
+    withMiddle.add(INT_MIN_VALUE + 20);
+    assertThat(shouldRead(in("id", withMiddle)))
+        .as("Should read: id between lower and upper bounds (30 < 50 < 79)")
+        .isTrue();
+
+    List<Integer> onlyBelow = Lists.newArrayList();
+    for (int i = 1; i <= 300; i += 1) {
+      onlyBelow.add(INT_MIN_VALUE - i);
+    }
+
+    assertThat(shouldRead(in("id", onlyBelow)))
+        .as("Should not read: all values below lower bound")
+        .isFalse();
+
+    assertThat(shouldRead(and(in("id", outside), in("id", withMiddle))))
+        .as("Should not read: one of the large IN conjuncts cannot match")
+        .isFalse();
+
+    assertThat(shouldRead(in("all_nulls", withMiddle)))
+        .as("Should skip: in on all nulls column")
+        .isFalse();
+  }
+
+  @TestTemplate
   public void testIntegerNotIn() {
     boolean shouldRead = shouldRead(notIn("id", INT_MIN_VALUE - 25, INT_MIN_VALUE - 24));
     assertThat(shouldRead).as("Should read: id below lower bound (5 < 30, 6 < 30)").isTrue();
@@ -985,8 +1037,9 @@ public class TestMetricsRowGroupFilter {
       ids.add(id);
     }
 
+    // IN lists above the limit are evaluated with a binary search over the sorted values
     shouldRead = shouldRead(in("id", ids));
-    assertThat(shouldRead).as("Should read if IN is not evaluated").isTrue();
+    assertThat(shouldRead).as("Should not read: all values below lower bound").isFalse();
   }
 
   @TestTemplate

@@ -24,6 +24,7 @@ import org.apache.iceberg.ScanTaskGroup;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.types.Types;
 import org.apache.spark.broadcast.Broadcast;
@@ -40,6 +41,7 @@ class SparkInputPartition implements InputPartition, HasPartitionKey, Serializab
   private final boolean caseSensitive;
   private final transient String[] preferredLocations;
   private final boolean cacheDeleteFilesOnExecutors;
+  private final Broadcast<Expression> rowGroupFilterBroadcast;
 
   private transient Schema projection = null;
 
@@ -52,6 +54,28 @@ class SparkInputPartition implements InputPartition, HasPartitionKey, Serializab
       boolean caseSensitive,
       String[] preferredLocations,
       boolean cacheDeleteFilesOnExecutors) {
+    this(
+        groupingKeyType,
+        taskGroup,
+        tableBroadcast,
+        fileIOBroadcast,
+        projectionString,
+        caseSensitive,
+        preferredLocations,
+        cacheDeleteFilesOnExecutors,
+        null);
+  }
+
+  SparkInputPartition(
+      Types.StructType groupingKeyType,
+      ScanTaskGroup<?> taskGroup,
+      Broadcast<Table> tableBroadcast,
+      Broadcast<FileIO> fileIOBroadcast,
+      String projectionString,
+      boolean caseSensitive,
+      String[] preferredLocations,
+      boolean cacheDeleteFilesOnExecutors,
+      Broadcast<Expression> rowGroupFilterBroadcast) {
     this.groupingKeyType = groupingKeyType;
     this.taskGroup = taskGroup;
     this.tableBroadcast = tableBroadcast;
@@ -60,6 +84,7 @@ class SparkInputPartition implements InputPartition, HasPartitionKey, Serializab
     this.caseSensitive = caseSensitive;
     this.preferredLocations = preferredLocations;
     this.cacheDeleteFilesOnExecutors = cacheDeleteFilesOnExecutors;
+    this.rowGroupFilterBroadcast = rowGroupFilterBroadcast;
   }
 
   @Override
@@ -95,6 +120,14 @@ class SparkInputPartition implements InputPartition, HasPartitionKey, Serializab
 
   public boolean cacheDeleteFilesOnExecutors() {
     return cacheDeleteFilesOnExecutors;
+  }
+
+  /**
+   * Returns a filter used only to skip Parquet row groups, in addition to each task's residual, or
+   * null if there is none. Rows are not filtered with it.
+   */
+  public Expression rowGroupFilter() {
+    return rowGroupFilterBroadcast != null ? rowGroupFilterBroadcast.value() : null;
   }
 
   public Schema projection() {

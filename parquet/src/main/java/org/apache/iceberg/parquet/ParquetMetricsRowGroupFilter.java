@@ -19,8 +19,10 @@
 package org.apache.iceberg.parquet;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
@@ -51,6 +53,9 @@ public class ParquetMetricsRowGroupFilter {
 
   private final Schema schema;
   private final Expression expr;
+  // sorted values of IN predicates above IN_PREDICATE_LIMIT, computed once per bound literal set
+  // and reused for every row group
+  private final IdentityHashMap<Set<?>, Object[]> sortedInValues = new IdentityHashMap<>();
 
   public ParquetMetricsRowGroupFilter(Schema schema, Expression unbound) {
     this(schema, unbound, true);
@@ -402,8 +407,9 @@ public class ParquetMetricsRowGroupFilter {
         Collection<T> literals = literalSet;
 
         if (literals.size() > IN_PREDICATE_LIMIT) {
-          // skip evaluating the predicate if the number of values is too big
-          return ROWS_MIGHT_MATCH;
+          // large IN lists (e.g. runtime filters from joins) are checked with a binary search over
+          // the sorted values instead of a scan of every value per row group
+          return anyValueInRange(ref, literalSet, min(colStats, id), max(colStats, id));
         }
 
         T lower = min(colStats, id);
@@ -548,6 +554,35 @@ public class ParquetMetricsRowGroupFilter {
       }
 
       return ROWS_MIGHT_MATCH;
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> boolean anyValueInRange(
+        BoundReference<T> ref, Set<T> literalSet, T lower, T upper) {
+      Comparator<Object> comparator = (Comparator<Object>) ref.comparator();
+      Object[] sorted =
+          sortedInValues.computeIfAbsent(
+              literalSet,
+              set -> {
+                Object[] values = set.toArray();
+                Arrays.sort(values, comparator);
+                return values;
+              });
+
+      // index of the first value >= lower
+      int lo = 0;
+      int hi = sorted.length;
+      while (lo < hi) {
+        int mid = (lo + hi) >>> 1;
+        if (comparator.compare(sorted[mid], lower) < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+
+      boolean anyInRange = lo < sorted.length && comparator.compare(sorted[lo], upper) <= 0;
+      return anyInRange ? ROWS_MIGHT_MATCH : ROWS_CANNOT_MATCH;
     }
 
     @SuppressWarnings("unchecked")

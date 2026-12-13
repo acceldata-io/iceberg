@@ -26,6 +26,7 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.ScanTaskGroup;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.io.FileIO;
@@ -44,6 +45,8 @@ class RowDataReader extends BaseRowReader<FileScanTask> implements PartitionRead
   private static final Logger LOG = LoggerFactory.getLogger(RowDataReader.class);
 
   private final long numSplits;
+  // skips Parquet row groups only; null if there is none
+  private Expression rowGroupFilter = null;
 
   RowDataReader(SparkInputPartition partition) {
     this(
@@ -53,6 +56,7 @@ class RowDataReader extends BaseRowReader<FileScanTask> implements PartitionRead
         partition.projection(),
         partition.isCaseSensitive(),
         partition.cacheDeleteFilesOnExecutors());
+    this.rowGroupFilter = partition.rowGroupFilter();
   }
 
   RowDataReader(
@@ -111,7 +115,7 @@ class RowDataReader extends BaseRowReader<FileScanTask> implements PartitionRead
           task.file().format(),
           task.start(),
           task.length(),
-          task.residual(),
+          readFilter(task, rowGroupFilter),
           readSchema,
           idToConstant);
     }

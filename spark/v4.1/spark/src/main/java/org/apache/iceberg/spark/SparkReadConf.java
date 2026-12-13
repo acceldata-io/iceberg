@@ -413,6 +413,31 @@ public class SparkReadConf {
     return maxOverlapPercent;
   }
 
+  public int runtimeFilterFileMetricsMaxSelectivityPercent() {
+    int maxSelectivityPercent =
+        confParser
+            .intConf()
+            .sessionConf(SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MAX_SELECTIVITY_PERCENT)
+            .defaultValue(
+                SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MAX_SELECTIVITY_PERCENT_DEFAULT)
+            .parse();
+    Preconditions.checkArgument(
+        maxSelectivityPercent >= 0 && maxSelectivityPercent <= 100,
+        "Invalid %s, must be between 0 and 100: %s",
+        SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_MAX_SELECTIVITY_PERCENT,
+        maxSelectivityPercent);
+    return maxSelectivityPercent;
+  }
+
+  public boolean runtimeFilterFileMetricsRowGroupFilteringEnabled() {
+    return confParser
+        .booleanConf()
+        .sessionConf(SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ROW_GROUP_FILTERING_ENABLED)
+        .defaultValue(
+            SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ROW_GROUP_FILTERING_ENABLED_DEFAULT)
+        .parse();
+  }
+
   public boolean reportColumnStats() {
     return confParser
         .booleanConf()

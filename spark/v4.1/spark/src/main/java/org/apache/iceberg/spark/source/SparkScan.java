@@ -170,6 +170,14 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
 
   protected abstract List<? extends ScanTaskGroup<?>> taskGroups();
 
+  /**
+   * Returns a filter that readers use only to skip Parquet row groups, in addition to each task's
+   * residual, or null if there is none.
+   */
+  protected Expression rowGroupFilter() {
+    return null;
+  }
+
   @Override
   public Batch toBatch() {
     return new SparkBatch(
@@ -180,7 +188,8 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
         groupingKeyType(),
         taskGroups(),
         projection,
-        hashCode());
+        hashCode(),
+        rowGroupFilter());
   }
 
   @Override
